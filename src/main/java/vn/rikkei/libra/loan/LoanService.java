@@ -1,11 +1,16 @@
 package vn.rikkei.libra.loan;
 
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import vn.rikkei.libra.book.Book;
 import vn.rikkei.libra.book.BookRepository;
+import vn.rikkei.libra.common.BadRequestException;
 import vn.rikkei.libra.common.BusinessException;
 import vn.rikkei.libra.common.ResourceNotFoundException;
 
@@ -15,6 +20,13 @@ public class LoanService {
 
     /** Mỗi lượt mượn được giữ sách 14 ngày. */
     public static final int LOAN_DAYS = 14;
+    /** Mỗi lần gia hạn thêm 7 ngày, tối đa 2 lần. */
+    public static final int RENEW_DAYS = 7;
+    public static final int MAX_RENEW_COUNT = 2;
+    /** Phí trễ hạn: 5.000 đồng / ngày. */
+    public static final long LATE_FEE_PER_DAY = 5_000L;
+
+    private static final Set<String> VALID_STATUSES = Set.of("ACTIVE", "OVERDUE", "RETURNED");
 
     private final LoanRepository loanRepository;
     private final BookRepository bookRepository;
@@ -50,5 +62,69 @@ public class LoanService {
         Book book = loan.getBook();
         book.setAvailableCopies(book.getAvailableCopies() + 1);
         return LoanResponse.from(loan);
+    }
+
+    public LoanResponse renew(Long loanId) {
+        Loan loan = loanRepository.findById(loanId)
+                .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy lượt mượn id=" + loanId));
+        if (loan.getReturnedAt() != null) {
+            throw new BusinessException(HttpStatus.CONFLICT, "ALREADY_RETURNED", "Lượt mượn này đã trả sách");
+        }
+        LocalDate today = LocalDate.now();
+        if (loan.getDueDate().isBefore(today)) {
+            throw new BusinessException(HttpStatus.CONFLICT, "OVERDUE", "Lượt mượn đã quá hạn, không thể gia hạn");
+        }
+        int currentRenewCount = loan.getRenewCount() == null ? 0 : loan.getRenewCount();
+        if (currentRenewCount >= MAX_RENEW_COUNT) {
+            throw new BusinessException(HttpStatus.CONFLICT, "RENEW_LIMIT", "Lượt mượn đã đạt giới hạn gia hạn tối đa");
+        }
+        loan.setDueDate(loan.getDueDate().plusDays(RENEW_DAYS));
+        loan.setRenewCount(currentRenewCount + 1);
+        return LoanResponse.from(loan);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ReaderLoanResponse> getReaderLoans(String email, String statusFilter) {
+        String normalizedFilter = null;
+        if (statusFilter != null && !statusFilter.isBlank()) {
+            normalizedFilter = statusFilter.trim().toUpperCase(Locale.ROOT);
+            if (!VALID_STATUSES.contains(normalizedFilter)) {
+                throw new BadRequestException("Giá trị status không hợp lệ: " + statusFilter
+                        + ". Chỉ chấp nhận ACTIVE, OVERDUE, RETURNED");
+            }
+        }
+        LocalDate today = LocalDate.now();
+        String finalFilter = normalizedFilter;
+        return loanRepository.findByReaderEmailWithBookOrderByDueDateAscIdAsc(email.trim()).stream()
+                .map(loan -> toReaderLoanResponse(loan, today))
+                .filter(res -> finalFilter == null || finalFilter.equals(res.status()))
+                .toList();
+    }
+
+    private ReaderLoanResponse toReaderLoanResponse(Loan loan, LocalDate today) {
+        String status;
+        long overdueDays;
+        if (loan.getReturnedAt() != null) {
+            status = "RETURNED";
+            overdueDays = Math.max(0L, ChronoUnit.DAYS.between(loan.getDueDate(), loan.getReturnedAt()));
+        } else if (loan.getDueDate().isBefore(today)) {
+            status = "OVERDUE";
+            overdueDays = ChronoUnit.DAYS.between(loan.getDueDate(), today);
+        } else {
+            status = "ACTIVE";
+            overdueDays = 0L;
+        }
+        long lateFee = overdueDays * LATE_FEE_PER_DAY;
+        return new ReaderLoanResponse(
+                loan.getId(),
+                loan.getBook().getId(),
+                loan.getBook().getTitle(),
+                loan.getBorrowedAt(),
+                loan.getDueDate(),
+                loan.getReturnedAt(),
+                loan.getRenewCount(),
+                status,
+                overdueDays,
+                lateFee);
     }
 }
